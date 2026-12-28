@@ -159,8 +159,45 @@ def _extract_reviews(soup: BeautifulSoup, objects: list[dict]) -> list[dict]:
             reviews.append(row)
             seen.add(key)
 
+    for text_node in soup.select(".user-review-reviewTextWrapper"):
+        body = _text(text_node)
+        if not body:
+            continue
+
+        review_card = None
+        for ancestor in text_node.parents:
+            review_texts = ancestor.select(".user-review-reviewTextWrapper")
+            if len(review_texts) == 1 and ancestor.select_one(".user-review-left"):
+                review_card = ancestor
+                break
+
+        reviewer_info = review_card.select_one(".user-review-left") if review_card else None
+        reviewer_parts = reviewer_info.find_all("span", recursive=False) if reviewer_info else []
+        author = _text(reviewer_parts[0]) if reviewer_parts else ""
+        date = _text(reviewer_parts[1]) if len(reviewer_parts) > 1 else ""
+        images = []
+        if review_card:
+            for image in review_card.select("img[src], img[data-src]"):
+                image_url = image.get("src") or image.get("data-src")
+                if image_url:
+                    images.append(urljoin("https://www.myntra.com", image_url))
+            for image in review_card.select("[style*='background-image']"):
+                match = re.search(r"""url\(\s*['"]?(https?://[^'")]+)""", image.get("style", ""))
+                if match:
+                    images.append(match.group(1))
+
+        row = {
+            "Customer Review Text": body,
+            "Reviewer's Username": author,
+            "Date of Review": date,
+            "Reviewers Product Images": ", ".join(dict.fromkeys(images)),
+        }
+        key = tuple(row.values())
+        if key not in seen:
+            reviews.append(row)
+            seen.add(key)
+
     selectors = [
-        ".user-review-reviewText",
         ".detailed-reviews-user",
         "[data-testid='review-card']",
         ".review-card",
@@ -169,11 +206,24 @@ def _extract_reviews(soup: BeautifulSoup, objects: list[dict]) -> list[dict]:
     for selector in selectors:
         cards.extend(soup.select(selector))
     for card in cards:
-        body = _text(card.select_one(".user-review-reviewText, [itemprop='reviewBody'], .review-text")) or _text(card)
+        body = _text(
+            card.select_one(
+                ".user-review-reviewTextWrapper, .user-review-reviewText, "
+                "[itemprop='reviewBody'], .review-text"
+            )
+        ) or _text(card)
         if not body:
             continue
-        author = _text(card.select_one(".user-review-userInfo, [itemprop='author'], .reviewer-name"))
-        date_node = card.select_one("time, .user-review-date, [itemprop='datePublished']")
+        author = _text(
+            card.select_one(
+                ".user-review-left span:first-child, .user-review-userInfo, "
+                "[itemprop='author'], .reviewer-name"
+            )
+        )
+        date_node = card.select_one(
+            "time, .user-review-date, .user-review-left span:nth-child(2), "
+            "[itemprop='datePublished']"
+        )
         date = date_node.get("datetime", "") if date_node and date_node.name == "time" else _text(date_node)
         images = [
             urljoin("https://www.myntra.com", image.get("src") or image.get("data-src"))
@@ -197,18 +247,24 @@ def _product_from_html(soup: BeautifulSoup) -> dict:
     name = _text(soup.select_one("h1.pdp-title, h1.pdp-name, h1"))
     description = _text(
         soup.select_one(".pdp-product-description-content, .pdp-description-container, [itemprop='description']")
-    )
+    ) or _text(soup.select_one("h1.pdp-name"))
     discounted = _money(
         _text(soup.select_one(".pdp-price strong, .pdp-price, [itemprop='price'], .product-discountedPrice"))
     )
     original = _money(_text(soup.select_one(".pdp-mrp s, .pdp-price s, .product-strike")))
-    rating = _text(soup.select_one(".index-overallRating, .pdp-rating, [itemprop='ratingValue'], .product-ratingsContainer"))
+    discount_text = _text(soup.select_one(".pdp-discount, .product-discountPercentage"))
+    rating = _text(
+        soup.select_one(
+            ".index-averageRating span, .index-overallRating, .pdp-rating, "
+            "[itemprop='ratingValue'], .product-ratingsContainer"
+        )
+    )
     return {
         "Product Name": name,
         "Product Description": description,
         "Discounted Price": discounted,
         "Original Price": original,
-        "Discount Percentage": _discount(discounted, original),
+        "Discount Percentage": _discount(discounted, original, discount_text),
         "Customer Rated Rating": rating,
     }
 
@@ -288,6 +344,23 @@ class MyntraScraper:
         page.wait_for_timeout(self.render_wait_ms)
         return page.content()
 
+    def _load_review_page(self, page, review_url: str) -> BeautifulSoup:
+        self._get_html(page, review_url)
+        previous_height = -1
+        stable_scrolls = 0
+        for _ in range(12):
+            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            page.wait_for_timeout(600)
+            height = page.evaluate("document.body.scrollHeight")
+            if height == previous_height:
+                stable_scrolls += 1
+                if stable_scrolls >= 2:
+                    break
+            else:
+                stable_scrolls = 0
+                previous_height = height
+        return BeautifulSoup(page.content(), "html.parser")
+
     def scrape(self, listing_url: str, max_products: int = 10) -> list[dict]:
         listing_url = validate_myntra_url(listing_url)
         max_products = max(1, min(int(max_products), 25))
@@ -334,6 +407,22 @@ class MyntraScraper:
                         for key in CSV_COLUMNS[:6]:
                             product[key] = product.get(key) or structured.get(key) or html_product.get(key, "")
                         reviews = _extract_reviews(detail_soup, detail_objects)
+
+                        all_reviews_link = detail_soup.select_one(
+                            "a.detailed-reviews-allReviews[href]"
+                        )
+                        if all_reviews_link:
+                            review_url = urljoin(product["url"], all_reviews_link["href"])
+                            review_soup = self._load_review_page(page, review_url)
+                            all_reviews = _extract_reviews(
+                                review_soup, list(_json_objects(review_soup))
+                            )
+                            seen_reviews = {tuple(review.values()) for review in reviews}
+                            reviews.extend(
+                                review for review in all_reviews
+                                if tuple(review.values()) not in seen_reviews
+                            )
+
                         if not reviews:
                             reviews = [{column: "" for column in REVIEW_COLUMNS}]
                         for review in reviews:

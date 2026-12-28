@@ -22,7 +22,7 @@ Open <http://127.0.0.1:5000>.
 ## Use
 
 - Enter `https://www.myntra.com/men-tshirts` and choose a product limit (the app caps it at 25).
-- Scraping uses headless Chromium (Playwright) to render JavaScript, then BeautifulSoup to parse the resulting HTML. It waits between product pages and does not sign in, call undocumented APIs, or bypass access controls.
+- Scraping uses headless Chromium (Playwright) to render JavaScript, then BeautifulSoup to parse the resulting HTML. When a product page exposes a public "View all reviews" link, the scraper follows it and scrolls the review page until its height stabilizes (up to 12 scrolls) to collect lazy-loaded reviews. It waits between product pages and does not sign in, call undocumented APIs, or bypass access controls.
 - Data is saved to `data/myntra_products.csv`. Download the CSV from the dashboard or replace the data by uploading a CSV with the dashboard's column headings.
 - The dashboard displays product and review rows, searchable by text, plus price, discount, and rating charts.
 
